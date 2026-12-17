@@ -148,6 +148,7 @@ AemPlatformWellSync/            the worker service
 ├── Properties/                 launch settings, WinX64 publish profile
 ├── appsettings.json.example    copy to appsettings.json
 └── Dockerfile, .dockerignore
+AemPlatformWellSync.Tests/      xUnit tests, see its README.md
 docker-compose.yaml             builds and runs the image
 README.md, RELEASE.md
 ```
