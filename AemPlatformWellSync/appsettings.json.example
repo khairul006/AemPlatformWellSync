@@ -1,74 +1,15 @@
 {
-  "KeyVault": {
-    "Uri": "",
-    "ClientId": ""
+  "ConnectionStrings": {
+    "Default": "Server=(localdb)\\MSSQLLocalDB;Database=AemPlatformWellSync;Trusted_Connection=True;TrustServerCertificate=True;Connect Timeout=30"
   },
-  "RabbitMQ": {
-    "Default": {
-      "Host": "",
-      "Port": 5672,
-      "VirtualHost": "",
-      "Username": "",
-      "Password": "",
-      "Queues": {
-        "Client": {
-          "Enabled": false,
-          "QueueName": "TXN.REQUEST",
-          "Prefetch": 10
-        },
-        "Persistor": {
-          "Enabled": false,
-          "QueueName": "TXN.RESPONSE",
-          "Prefetch": 10
-        }
-      },
-      "Exchanges": {
-        "Persistor": {
-          "ExchangeName": "TXN",
-          "ExchangeType": "direct",
-          "RoutingKey": "TXN.RESPONSE"
-        }
-      }
-    }
-  },
-  "PostgreSQL": {
-    "Host": "",
-    "Port": 5432,
+  "ApiSettings": {
+    "BaseUrl": "http://test-demo.aemenersol.com",
+    "LoginPath": "/api/Account/Login",
+    "PlatformWellActualPath": "/api/PlatformWell/GetPlatformWellActual",
+    "PlatformWellDummyPath": "/api/PlatformWell/GetPlatformWellDummy",
+    "TimeoutSeconds": 30,
     "Username": "",
-    "Password": "",
-    "Database": "",
-    "Schema": "",
-    "SslMode": ""
-  },
-  "Oracle": {
-    "Host": "",
-    "Port": 1521,
-    "Username": "",
-    "Password": "",
-    "ServiceName": "",
-    "UseTcps": false
-  },
-  "Redis": {
-    "Host": "",
-    "Port": 6379,
-    "Password": "",
-    "Database": 0,
-    "UseSsl": false,
-    "SslHost": ""
-  },
-  "ElasticSearch": {
-    "BaseUrl": "",
-    "Username": "",
-    "Password": "",
-    "Index": ""
-  },
-  "Application": {
-    "ApiUrl": "",
-    "IgnoreServerCert": false,
-    "DemoSync": {
-      "SyncEnabled": true,
-      "SyncInterval": "00:01:00"
-    }
+    "Password": ""
   },
   "Logging": {
     "LogLevel": {
