@@ -3,9 +3,6 @@ using Microsoft.Extensions.Hosting.WindowsServices;
 using Serilog;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using AemPlatformWellSync.Configs;
-using AemPlatformWellSync.Interfaces;
-using AemPlatformWellSync.Providers;
 using AemPlatformWellSync.Services;
 using AemPlatformWellSync.Workers;
 
@@ -75,16 +72,11 @@ public class Program
                .ConfigureServices((hostContext, services) =>
                {
                    // Bind settings sections
-                   services.Configure<RabbitMQSettings>(hostContext.Configuration.GetSection("RabbitMQ"));
-                   services.Configure<PostgreSQLSettings>(hostContext.Configuration.GetSection("PostgreSQL"));
-                   services.Configure<RedisSettings>(hostContext.Configuration.GetSection("Redis"));
-                   services.Configure<ElasticSearchSettings>(hostContext.Configuration.GetSection("ElasticSearch"));
+                   //services.Configure<PostgreSQLSettings>(hostContext.Configuration.GetSection("PostgreSQL"));
                    services.Configure<ApplicationSettings>(hostContext.Configuration.GetSection("Application"));
 
                    // Infrastructure clients (shared, one connection/pool per process)
-                   services.AddSingleton<IRabbitMQService, RabbitMQService>();
-                   services.AddSingleton<IPostgresService, PostgresService>();
-                   services.AddSingleton<IRedisService, RedisService>();
+                   //services.AddSingleton<IPostgresService, PostgresService>();
 
                    // Business services: transient, resolved per message through a scope
                    services.AddTransient<IPersistorService, PersistorService>();
@@ -100,16 +92,6 @@ public class Program
                                handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
                            return handler;
                        });
-                   services.AddHttpClient<IElasticSearchService, ElasticSearchService>();
-
-                   // Workers: each queue worker is switched on/off in appsettings
-                   var queues = hostContext.Configuration.GetSection("RabbitMQ:Default:Queues");
-
-                   if (queues.GetValue<bool>("Client:Enabled"))
-                       services.AddHostedService<ClientWorker>();
-
-                   if (queues.GetValue<bool>("Persistor:Enabled"))
-                       services.AddHostedService<PersistorWorker>();
 
                    // Timer worker, no queue
                    if (hostContext.Configuration.GetValue<bool>("Application:DemoSync:SyncEnabled"))
