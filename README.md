@@ -1,298 +1,231 @@
 # AemPlatformWellSync
 
-**AemPlatformWellSync** is a `dotnet new` template for .NET 10 worker services that consume messages, call other systems and store the results.
-It ships the Teras building blocks (RabbitMQ, PostgreSQL, Redis, Elasticsearch, Oracle, SQL Server, Serilog, Azure Key Vault, Docker, Windows service) and a small working example:
-- **Client Worker** consumes a message, posts it to an API and publishes the result.
-- **Persistor Worker** consumes that result and saves it to PostgreSQL.
-- **Demo Sync Worker** runs a job on a timer, with no queue.
+**AemPlatformWellSync** is a .NET 10 worker service that copies Platform and Well data from the AEM API into Microsoft SQL Server.
+It logs in to the API, downloads every platform with its wells, then inserts or updates the matching rows in the `Platform` and `Well` tables.
 
-Each queue worker has its own queue, ACK/NACK handling and retry queues, so a failure in one does not block the other.
-
-> ⚠️ **Note:** This is a **template**, not a complete, ready-to-deploy application. It builds successfully out of the box, but anyone using it should modify the services and models according to their own project needs and requirements.
-
----
+The service runs **one synchronization per start** and then exits. The exit code tells you whether it worked: `0` for success, `1` for failure.
 
 ## Features
 
-Building blocks
-- ✅ RabbitMQ: one shared connection, consumers with manual ACK, pooled publisher channels, TTL retry queues, AMQPS
-- ✅ PostgreSQL connection handling (Npgsql + Dapper)
-- ✅ Oracle and Microsoft SQL Server providers (`OracleService`, `SqlServerService`), not registered by default
-- ✅ Redis connection handling (strings and hashes)
-- ✅ Elasticsearch typed `HttpClient` (`IElasticSearchService`: index and update documents)
-- ✅ Security utilities: HMAC SHA256 (`HashUtil`), JWS HS256 + JWE A256GCM (`SecurityUtil`), RS256 (`RsaSecurityUtil`)
-- ✅ Optional Azure Key Vault secrets: set `KeyVault:Uri` (and `KeyVault:ClientId` for a user-assigned identity); secret `PostgreSQL--Password` overrides `PostgreSQL:Password`
-- ✅ Serilog logging to console and a daily rolling file, configured in `appsettings.json`
-- ✅ Non-zero exit code when startup or a worker fails, so Docker, Azure and Windows service recovery see it
-- ✅ Runs as a console app, a Docker container or a Windows service
+Sync Worker (`SyncWorker`)
+- Apply pending database migrations. The database and tables are created on the first run.
+- Run one synchronization, then stop the application.
+- If anything fails, log the error and exit with code `1`.
 
-Client Worker (`ClientWorker` → `TxnService`)
-- Consume `TxnMsg` messages from `Queues.Client` (`TXN.REQUEST`).
-- Messages that cannot be deserialized are ACKed and dropped.
-- POST the message as JSON to `{Application.ApiUrl}/transactions`.
-  - If the API cannot be reached or returns a non-2xx status, the message is NACKed and RabbitMQ redelivers it.
-- Publish the message and the API response (`TxnResponsePst`) to `Exchanges.Persistor`. Every attempt is published, so retried calls are saved too.
-- If the response code is in `TxnService.RetryPolicies`, retry through a TTL queue:
-  - `BUSY`: up to 3 retries, after 5s, 30s and 5m.
-  - `TIMEOUT`: 1 retry, after 30s.
-  - After the last retry the message is dropped and logged at Warning.
-- Any other response code: ACK.
+Synchronization (`SyncService`)
+- Log in with `POST {ApiSettings.LoginPath}` and receive a bearer token.
+- Download platforms and their wells with `GET {ApiSettings.PlatformWellPath}`.
+- Upsert into `Platform` and `Well`, matched on the `Id` from the API.
+  - A missing or `null` property keeps the stored value instead of erasing it.
+  - A well without a `platformId` uses the platform it is nested under.
+  - Rows that are no longer in the API response are **not** deleted.
+- Skip invalid records and log a warning for each one:
+  - A platform or well with a missing ID, or an ID that is not above 0.
+  - A well whose platform is in neither the API response nor the database.
+- Save everything in a single transaction, so a failed run leaves the data unchanged.
+- Log how many rows were inserted, updated, unchanged and skipped for each table.
 
-Persistor Worker (`PersistorWorker` → `PersistorService`)
-- Consume `TxnResponsePst` messages from `Queues.Persistor` (`TXN.RESPONSE`).
-- Messages that cannot be deserialized are ACKed and dropped.
-- Upsert into the `txn` table, keyed on `transaction_id`, so a re-delivered message updates the row instead of duplicating it.
-- On a database error, retry after 30s, 5m and 30m, then drop the message.
+Error handling
+- HTTP errors, network errors, timeouts and unreadable JSON from the API are logged as one clear message.
+- There is no retry inside the service. Start it again to retry.
 
-Demo Sync Worker (`DemoSyncWorker`)
-- Run once at startup, then every `Application.DemoSync.SyncInterval` (default `00:01:00`).
-- The job (`SyncAsync`) only logs. Replace it with your own, e.g. reloading a lookup table into memory.
-- A failed run is logged and the next tick tries again.
-
-Each queue worker is switched on or off with `RabbitMQ.Default.Queues.<Worker>.Enabled` (`Client`, `Persistor`), and the sync worker with `Application.DemoSync.SyncEnabled`.
-
----
-
-## Use Case
-
-This template is suitable for:
-
-- Background processing services
-- Message-driven architectures
-- Queue-based data processing
-- Integration services between systems
-- Scheduled jobs (cache refresh, data sync)
-
----
-
-## Example Project Flow
-
-1. `ClientWorker` consumes a `TxnMsg` from `TXN.REQUEST`.
-2. `TxnService` posts it to the external API and gets a `TxnResponse` back.
-3. `TxnService` publishes the message and response to the `TXN` exchange, which routes it to `TXN.RESPONSE`.
-4. Depending on the response code, the original message is ACKed or sent to a retry queue.
-5. `PersistorWorker` consumes the result from `TXN.RESPONSE` and `PersistorService` upserts it into the `txn` table.
-
-### Sequence Diagram
-
-```mermaid
-sequenceDiagram
-    participant Q1 as RabbitMQ (TXN.REQUEST)
-    participant CW as Client Worker
-    participant API as External API
-    participant EX as RabbitMQ (TXN exchange)
-    participant Q2 as RabbitMQ (TXN.RESPONSE)
-    participant PW as Persistor Worker
-    participant DB as PostgreSQL (txn)
-    participant DS as Demo Sync Worker
-
-    %% =========================
-    %% CLIENT WORKER FLOW
-    %% =========================
-    Q1->>CW: TxnMsg
-    CW->>API: POST {ApiUrl}/transactions
-
-    alt API unreachable or non-2xx
-        CW-->>Q1: NACK (redelivered)
-    else TxnResponse received
-        API-->>CW: TxnResponse (responseCode)
-        CW->>EX: Publish TxnResponsePst (routing key TXN.RESPONSE)
-        EX->>Q2: Route to TXN.RESPONSE
-
-        alt BUSY
-            CW-->>Q1: Retry via .retry.5s → .retry.30s → .retry.5m, then drop
-        else TIMEOUT
-            CW-->>Q1: Retry once via .retry.30s, then drop
-        else Other code
-            CW-->>Q1: ACK
-        end
-    end
-
-    %% =========================
-    %% PERSISTOR WORKER FLOW
-    %% =========================
-    Q2->>PW: TxnResponsePst
-    PW->>DB: Upsert txn (on transaction_id)
-
-    alt Success
-        PW-->>Q2: ACK
-    else Database error
-        PW-->>Q2: Retry via .retry.30s → .retry.5m → .retry.30m, then drop
-    end
-
-    %% =========================
-    %% DEMO SYNC WORKER FLOW
-    %% =========================
-    loop At startup, then every SyncInterval
-        DS->>DS: SyncAsync (replace with your job)
-    end
-```
-
-### RabbitMQ Structure
-
-```mermaid
-flowchart LR
-    subgraph RMQ["RabbitMQ (RabbitMQ.Default)"]
-        Q_REQ[("TXN.REQUEST<br/>Queues.Client")]
-        Q_REQ_R[("TXN.REQUEST.retry<br/>.5s / .30s / .5m")]
-        EX{{"TXN (direct)<br/>Exchanges.Persistor"}}
-        Q_RSP[("TXN.RESPONSE<br/>Queues.Persistor")]
-        Q_RSP_R[("TXN.RESPONSE.retry<br/>.30s / .5m / .30m")]
-    end
-
-    CW(["ClientWorker<br/>TxnService"])
-    PW(["PersistorWorker<br/>PersistorService"])
-    API["External API<br/>Application.ApiUrl"]
-    DB[("PostgreSQL<br/>txn")]
-
-    Q_REQ -->|consume| CW
-    CW -->|POST /transactions| API
-    CW -->|publish, routing key TXN.RESPONSE| EX
-    EX -->|binding TXN.RESPONSE| Q_RSP
-    Q_RSP -->|consume| PW
-    PW -->|upsert| DB
-
-    CW -.->|retry| Q_REQ_R
-    Q_REQ_R -.->|TTL expires| Q_REQ
-    PW -.->|retry| Q_RSP_R
-    Q_RSP_R -.->|TTL expires| Q_RSP
-
-    class Q_REQ,Q_REQ_R,Q_RSP,Q_RSP_R queue
-    class EX exchange
-    class CW,PW svc
-    class API,DB ext
-
-    classDef queue fill:#e3f2fd,stroke:#1565c0
-    classDef exchange fill:#fff3e0,stroke:#ef6c00
-    classDef svc fill:#e8f5e9,stroke:#2e7d32
-    classDef ext fill:#fce4ec,stroke:#ad1457
-```
-
-A retry queue has a message TTL and dead-letters back to its main queue through the default exchange. The `retry-count` header tells the service which attempt it is on.
-
----
-
-## Requirements
-
-- [.NET 10.0 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)
-- RabbitMQ (`Client` and `Persistor` queue workers)
-- PostgreSQL (`Persistor` worker, `txn` table)
-- Optional, only if you use their providers: Redis, Elasticsearch, Oracle, Microsoft SQL Server
+Hosting
+- Runs as a console app, a Docker container or a Windows service.
+- Logs to the console and to a daily rolling file, configured in the `Serilog` section.
+- Optional Azure Key Vault for secrets.
 
 ---
 
 ## Infrastructure
 
-The example workers need the following to exist before they start. The service does not create queues, exchanges or tables.
+This service depends on the AEM API and Microsoft SQL Server.
 
-Postgres
-- Create the `txn` table with [`AemPlatformWellSync/Seed/txn.sql`](./AemPlatformWellSync/Seed/txn.sql).
+AEM API
+- Set `ApiSettings.BaseUrl`, `ApiSettings.Username` and `ApiSettings.Password` in appsettings.
+- `ApiSettings.PlatformWellPath` selects the endpoint to read:
+  - `/api/PlatformWell/GetPlatformWellActual`
+  - `/api/PlatformWell/GetPlatformWellDummy`
 
-RabbitMQ
-- Create the queues defined in appsettings `Queues.Client` (`TXN.REQUEST`) and `Queues.Persistor` (`TXN.RESPONSE`).
-- Create the exchange defined in appsettings `Exchanges.Persistor` (`TXN`) as a **direct** exchange, and bind `TXN.RESPONSE` to it with routing key `TXN.RESPONSE`.
-- Retry queues are created automatically when each worker starts:
-  - Client: `TXN.REQUEST.retry.5s`, `.retry.30s`, `.retry.5m` (from `TxnService.RetryPolicies`).
-  - Persistor: `TXN.RESPONSE.retry.30s`, `.retry.5m`, `.retry.30m` (from `PersistorService.RetryPolicies`).
+Microsoft SQL Server
+- Set `ConnectionStrings.Default` in appsettings.
+- There is no SQL script to run. The service creates the database, the tables and `__EFMigrationsHistory` by itself.
+- The login needs permission to create the database (first run only), create and alter tables, and read and write data.
+- The example connection string uses LocalDB, which is for development on Windows only. Use a full SQL Server instance for Docker and Windows service deployments.
 
-Redis, Elasticsearch
-- Set `Redis.*` and `ElasticSearch.*` in appsettings only when your code uses them.
+---
+
+## Prerequisites
+
+- [.NET 10.0 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)
+- Microsoft SQL Server, or [SQL Server Express LocalDB](https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/sql-server-express-localdb) for development
+- An AEM API account
 
 ---
 
 ## Getting Started
 
-1. Clone the repository
+Run these commands from the repository root.
 
-   ```bash
-   git clone https://github.com/khairul006/AemPlatformWellSync.git
+1. Create your config file. `appsettings.json` is git-ignored because it holds credentials.
+
+   ```powershell
+   Copy-Item AemPlatformWellSync/appsettings.json.example AemPlatformWellSync/appsettings.json
    ```
 
-2. Copy `AemPlatformWellSync/appsettings.json.example` to `AemPlatformWellSync/appsettings.json` and fill in the RabbitMQ, PostgreSQL and `Application.ApiUrl` values. `appsettings.json` is git-ignored.
+2. Fill in `ApiSettings.Username` and `ApiSettings.Password`, and check `ConnectionStrings.Default`.
 
-3. Create the [infrastructure](#infrastructure), then switch on the workers you want: `RabbitMQ.Default.Queues.Client.Enabled`, `RabbitMQ.Default.Queues.Persistor.Enabled` (both `false` in the example) and `Application.DemoSync.SyncEnabled`.
+3. Run the service:
 
-4. Run the worker service from the repository root:
-
-   ```bash
+   ```powershell
    dotnet run --project AemPlatformWellSync
    ```
+
+A successful run ends like this:
+
+```text
+[INF] Platform: 0 inserted, 0 updated, 10 unchanged, 0 skipped.
+[INF] Well: 0 inserted, 0 updated, 15 unchanged, 0 skipped.
+[INF] Synchronization completed in 887 ms.
+```
+
+### Configuration
+
+| Key | Description |
+|---|---|
+| `ConnectionStrings.Default` | SQL Server connection string |
+| `ApiSettings.BaseUrl` | AEM API address |
+| `ApiSettings.LoginPath` | Login endpoint |
+| `ApiSettings.PlatformWellPath` | Platform and well endpoint |
+| `ApiSettings.TimeoutSeconds` | Timeout for each API call, default `30` |
+| `ApiSettings.Username`, `ApiSettings.Password` | AEM API credentials |
+| `KeyVault.Uri` | Optional, Azure only. Loads secrets from this Key Vault |
+| `KeyVault.ClientId` | Optional. Client ID of a user-assigned managed identity |
+| `Serilog` | Log level, console and file output |
+
+Settings are loaded in this order, and later sources override earlier ones:
+1. `/app/config/appsettings.json` if it exists, otherwise `appsettings.json` next to the application.
+2. Environment variables, with `__` between levels, e.g. `ApiSettings__Password`.
+3. Azure Key Vault, with `--` between levels, e.g. `ApiSettings--Password`.
+
+The `Serilog` section is read from the JSON file only. .NET User Secrets are not loaded.
+
+### Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | The synchronization completed |
+| `1` | The config file is missing, startup failed, the synchronization failed, or the service was stopped before it finished |
+
+### Changing the Database Schema
+
+Change the entities or `AppDbContext`, then add a migration. It is applied the next time the service runs.
+
+```powershell
+# Once per machine. Use the same major version as the EF Core packages
+dotnet tool install -g dotnet-ef --version 10.0.14
+
+dotnet ef migrations add <MigrationName> --project AemPlatformWellSync
+```
+
+`appsettings.json` must exist, because the tool starts the application to read its configuration. The tool then stops it, so a `HostAbortedException` in the output is expected.
 
 ### Project Structure
 
 ```text
-AemPlatformWellSync.sln              solution, one folder per project
-AemPlatformWellSync/                 the worker service
-├── Program.cs                  config path, Serilog, Key Vault, DI, workers on/off
-├── Configs/                    one settings class per appsettings section
+AemPlatformWellSync.slnx        solution
+AemPlatformWellSync/            the worker service
+├── Program.cs                  config, logging, dependency injection, exit code
+├── Configs/                    settings classes (ApiSettings)
 ├── Interfaces/                 one interface per service and provider
-├── Providers/                  infrastructure clients (RabbitMQ, Postgres, Redis, Elasticsearch, Oracle, SQL Server)
-├── Services/                   business logic (TxnService, PersistorService)
-├── Workers/                    background workers (ClientWorker, PersistorWorker, DemoSyncWorker)
-├── Models/                     messages, API bodies, RabbitmqHandlerResult / RetryPolicy
-├── Converters/                 System.Text.Json converters
-├── Utils/                      static helpers (hash, JWS/JWE, RSA, money, dates)
-├── Seed/                       SQL for the tables the service uses
+├── Migrations/                 EF Core migrations
+├── Models/
+│   ├── DTOs/                   API request and response bodies
+│   └── Entities/               database tables (Platform, Well)
+├── Providers/                  database access (AppDbContext, DatabaseService)
+├── Services/                   login, API download and synchronization
+├── Utils/                      static helpers
+├── Workers/                    SyncWorker
 ├── Properties/                 launch settings, WinX64 publish profile
-├── appsettings.json.example    documented config; copy to appsettings.json
+├── appsettings.json.example    copy to appsettings.json
 └── Dockerfile, .dockerignore
-AemPlatformWellSync.Tests/           xUnit tests, mirrors AemPlatformWellSync/ (not added yet)
+AemPlatformWellSync.Tests/      xUnit tests, see its README.md
 docker-compose.yaml             builds and runs the image
-.template.config/               dotnet new template definition, covers the whole solution
 README.md, RELEASE.md
 ```
 
 ---
 
-## Register .NET Worker Template
+## Architecture Overview
 
-After cloning or pulling this repository, register the template with your local .NET CLI.
+### Sequence Diagram
 
-1. Go to the repository root (the folder holding `.template.config`)
+```mermaid
+sequenceDiagram
+    participant SW as Sync Worker
+    participant DB as SQL Server
+    participant SS as Sync Service
+    participant API as AEM API
 
-   ```powershell
-   cd AemPlatformWellSync
-   ```
+    %% =========================
+    %% DATABASE MIGRATION
+    %% =========================
+    SW->>DB: Create database if needed, apply pending migrations
 
-2. Register the template
+    %% =========================
+    %% DOWNLOAD
+    %% =========================
+    SW->>SS: RunAsync
+    SS->>API: POST LoginPath (username, password)
+    API-->>SS: Bearer token
+    SS->>API: GET PlatformWellPath
+    API-->>SS: Platforms with nested wells
 
-   ```powershell
-   dotnet new install . --force
-   ```
+    %% =========================
+    %% UPSERT
+    %% =========================
+    SS->>DB: Load existing platforms and wells by ID
+    DB-->>SS: Existing rows
+    SS->>SS: Insert, update or skip each record
+    SS->>DB: Save all changes (one transaction)
 
-   > Use `--force` to replace an existing installation with the latest version.
-
-3. Verify the template
-
-   ```powershell
-   dotnet new list
-   ```
-
-   You should see:
-
-   ```text
-   Template Name          Short Name       Language  Tags
-   ---------------------  ---------------  --------  ---------------
-   TERAS Worker Template  AemPlatformWellSync   [C#]      Worker/Template
-   ```
-
-4. Create a new Worker Service (recommended: from the terminal)
-
-   ```powershell
-   dotnet new AemPlatformWellSync -n MyWorker -o C:\Development\DotNet\MyWorker
-   ```
-
-   Without `-o`, it creates a `MyWorker/` folder in the current directory.
-
-The template is now registered and ready to use. The new solution gets `MyWorker.sln`, a `MyWorker/` project and the same files as this repository, with `AemPlatformWellSync` renamed to `MyWorker`:
-
-```text
-MyWorker/
-├── MyWorker.sln
-└── MyWorker/MyWorker.csproj
+    %% =========================
+    %% RESULT
+    %% =========================
+    alt Success
+        SS-->>SW: Counts per table
+        SW->>SW: Stop, exit code 0
+    else Any step failed
+        SW->>SW: Log error, stop, exit code 1
+    end
 ```
 
-> **Visual Studio:** in **Create a new project**, tick **Place solution and project in the same directory**. When it is unticked, Visual Studio adds its own solution folder and puts this template (which already contains a solution) inside a project folder, giving three folder levels: `MySolution\MyWorker\MyWorker\MyWorker.csproj`. This is Visual Studio behaviour ([dotnet/templating #5022](https://github.com/dotnet/templating/issues/5022)); the template is marked as a solution template so Visual Studio at least drops its own extra `.sln`.
+### Database Structure
+
+```mermaid
+erDiagram
+    Platform ||--o{ Well : "has"
+
+    Platform {
+        int Id PK "from the API"
+        nvarchar(256) UniqueName
+        float Latitude
+        float Longitude
+        datetime2 CreatedAt
+        datetime2 UpdatedAt
+    }
+
+    Well {
+        int Id PK "from the API"
+        int PlatformId FK
+        nvarchar(256) UniqueName
+        float Latitude
+        float Longitude
+        datetime2 CreatedAt
+        datetime2 UpdatedAt
+    }
+```
+
+`CreatedAt` and `UpdatedAt` hold the values sent by the API, not the time of the synchronization. A platform that still has wells cannot be deleted.
 
 ---
 
@@ -318,9 +251,11 @@ docker compose build --push
 
 Set your registry in the `image` line of `docker-compose.yaml` before pushing.
 
-The image does not contain `appsettings.json` (it holds passwords and keys). Mount it at runtime:
-- Azure: `/app/config/appsettings.json`
-- Docker Compose: put it in `./data/appsettings.json`; `docker-compose.yaml` mounts it read-only at `/app/appsettings.json`
+The image does not contain `appsettings.json`, because it holds credentials. Mount it at runtime:
+- Docker Compose: put it in `./data/appsettings.json`. `docker-compose.yaml` mounts it read-only at `/app/appsettings.json`.
+- Azure: mount it at `/app/config/appsettings.json`.
+
+> ⚠️ `docker-compose.yaml` sets `restart: always`. The service exits after each synchronization, so Docker keeps starting it again and the synchronization repeats non-stop. To run it once and retry only after a failure, change it to `restart: on-failure`.
 
 ---
 
@@ -330,7 +265,7 @@ The image does not contain `appsettings.json` (it holds passwords and keys). Mou
 This packages the service into a single self-contained `.exe`, so the server does not need the .NET runtime installed. Use either option below.
 
 Option 1: Publish profile (recommended)
-- The publish settings are kept in `AemPlatformWellSync/Properties/PublishProfiles/WinX64.pubxml` (`win-x64`, self-contained, single file, no `.pdb`).
+- The publish settings are kept in `AemPlatformWellSync/Properties/PublishProfiles/WinX64.pubxml`.
 - Visual Studio: right-click the project → **Publish** → select the `WinX64` profile → **Publish**.
 - Terminal, from the repository root:
 
@@ -361,27 +296,29 @@ publish/AemPlatformWellSync
   |__ Microsoft.Data.SqlClient.SNI.dll
 ```
 
-`appsettings.json` is **not** published. It holds credentials and each server keeps its own copy, so a redeploy never overwrites the server's config.
+`appsettings.json` is **not** published. Each server keeps its own copy, so a redeploy never overwrites the server's credentials.
 
-### Deploy and Register Windows Service
+### Deploy
 Copy the published files to the target location on the server:
 ```text
 F:\Services\AemPlatformWellSync\
 ```
 
 First deployment only: copy `appsettings.json.example` to `appsettings.json` in the same folder and fill in the values.
-- Set the Serilog file sink `path` to an absolute path, e.g. `F:/Services/AemPlatformWellSync/Logs/worker-.log`. A Windows service starts in `C:\Windows\System32`, so the relative `Logs/worker-.log` would write there.
-- Leave `KeyVault.Uri` empty; Key Vault is for Azure only.
+- Set the Serilog file `path` to an absolute path, e.g. `F:/Services/AemPlatformWellSync/Logs/worker-.log`. A Windows service starts in `C:\Windows\System32`, so a relative path would write there.
+- Point `ConnectionStrings.Default` to a full SQL Server instance, and make sure the account that runs the service can log in to it.
 
-Open **PowerShell as Administrator**, then run:
+### Run on a Schedule
+The service synchronizes once and exits, so it needs something to start it. For a regular synchronization, create a task in Windows Task Scheduler that runs `AemPlatformWellSync.exe`. The task's last run result shows the exit code.
+
+### Register as a Windows Service
+Use this if one synchronization each time the server starts is enough. Open **PowerShell as Administrator**, then run:
 ```powershell
 sc.exe create AemPlatformWellSync binPath= "F:\Services\AemPlatformWellSync\AemPlatformWellSync.exe" start= auto
 
-# Restart automatically 60 seconds after a crash (failure counter resets after 1 day)
+# Start again 60 seconds after a failed synchronization (failure counter resets after 1 day)
 sc.exe failure AemPlatformWellSync reset= 86400 actions= restart/60000/restart/60000/restart/60000
 ```
-
-When a worker fails, the service exits with code 1, so these recovery actions restart it.
 
 Start the service:
 
@@ -389,38 +326,16 @@ Start the service:
 Start-Service AemPlatformWellSync
 ```
 
-Check that it's running:
+Check the result:
 
 ```powershell
 Get-Service AemPlatformWellSync
 ```
 
+`Stopped` is the normal status after a synchronization. Check the log file to confirm that it completed.
+
 ### Upgrade
-Stop the service, replace only `AemPlatformWellSync.exe` (keep the server's `appsettings.json`), then start it again:
-
-```powershell
-Stop-Service AemPlatformWellSync
-# copy the new AemPlatformWellSync.exe into F:\Services\AemPlatformWellSync\
-Start-Service AemPlatformWellSync
-```
-
-Check the version on the `.exe` (Properties → Details) or in the startup log line.
-
----
-
-## Notes
-
-This project is intended as a **starter template**, not a complete framework. It compiles and runs successfully as-is, but the services and models included are only examples.
-
-Before using it in a real project, you should:
-
-- Replace the example pieces with your own: `TxnMsg` / `TxnResponse` / `TxnResponsePst`, `TxnService` (endpoint and `RetryPolicies`), `PersistorService` and the `txn` table, and `DemoSyncWorker.SyncAsync`
-- Remove the workers, providers and settings you don't use (and their appsettings sections)
-- To use Oracle or SQL Server, bind its settings class and register its provider in `Program.cs`, e.g. `services.Configure<OracleSettings>(hostContext.Configuration.GetSection("Oracle"))` and `services.AddSingleton<IOracleService, OracleService>()`
-- Add every new setting to `appsettings.json.example` and this README
-- Adjust configuration (RabbitMQ, PostgreSQL, Redis) to match your environment
-
-The template is designed to be flexible and adaptable for various backend processing needs.
+Make sure the service is not running, then replace `AemPlatformWellSync.exe` and keep the server's `appsettings.json`. New database migrations are applied on the next run.
 
 ## Contributor
 - Jack of all trades - [Naisu](mailto:khairulzamidi2000@gmail.com)

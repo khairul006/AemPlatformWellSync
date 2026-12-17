@@ -1,10 +1,15 @@
+using AemPlatformWellSync.Configs;
+using AemPlatformWellSync.Interfaces;
+using AemPlatformWellSync.Providers;
+using AemPlatformWellSync.Services;
+using AemPlatformWellSync.Workers;
 using Azure.Identity;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting.WindowsServices;
+using Microsoft.Extensions.Options;
 using Serilog;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using AemPlatformWellSync.Services;
-using AemPlatformWellSync.Workers;
 
 
 namespace AemPlatformWellSync;
@@ -72,30 +77,28 @@ public class Program
                .ConfigureServices((hostContext, services) =>
                {
                    // Bind settings sections
-                   //services.Configure<PostgreSQLSettings>(hostContext.Configuration.GetSection("PostgreSQL"));
-                   services.Configure<ApplicationSettings>(hostContext.Configuration.GetSection("Application"));
+                   services.Configure<ApiSettings>(hostContext.Configuration.GetSection("ApiSettings"));
 
-                   // Infrastructure clients (shared, one connection/pool per process)
-                   //services.AddSingleton<IPostgresService, PostgresService>();
+                   // Infrastructure clients (AppDbContext is scoped: it tracks loaded rows and is not thread-safe)
+                   services.AddDbContext<AppDbContext>(options =>
+                       options.UseSqlServer(hostContext.Configuration.GetConnectionString("Default")));
+                   services.AddTransient<IDatabaseService, DatabaseService>();
 
-                   // Business services: transient, resolved per message through a scope
-                   services.AddTransient<IPersistorService, PersistorService>();
+                   // Business services: transient, resolved by the worker through a scope
+                   services.AddHttpClient<IAuthService, AuthService>(ConfigureApiClient);
+                   services.AddHttpClient<IPlatformWellApiService, PlatformWellApiService>(ConfigureApiClient);
+                   services.AddTransient<ISyncService, SyncService>();
 
-                   // Typed HttpClients are transient: never also register one as a singleton, which would hold one HttpClient forever
-                   var appSettings = hostContext.Configuration.GetSection("Application").Get<ApplicationSettings>();
-                   services.AddHttpClient<ITxnService, TxnService>(client => client.Timeout = TimeSpan.FromSeconds(30))
-                       .ConfigurePrimaryHttpMessageHandler(() =>
-                       {
-                           var handler = new HttpClientHandler();
-                           // Dev only: accepts any certificate from the external API
-                           if (appSettings?.IgnoreServerCert == true)
-                               handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
-                           return handler;
-                       });
+                   // Workers
+                   services.AddHostedService(provider =>
+                       ActivatorUtilities.CreateInstance<SyncWorker>(provider));
 
-                   // Timer worker, no queue
-                   if (hostContext.Configuration.GetValue<bool>("Application:DemoSync:SyncEnabled"))
-                       services.AddHostedService<DemoSyncWorker>();
+                   static void ConfigureApiClient(IServiceProvider provider, HttpClient client)
+                   {
+                       var settings = provider.GetRequiredService<IOptions<ApiSettings>>().Value;
+                       client.BaseAddress = new Uri(settings.BaseUrl);
+                       client.Timeout = TimeSpan.FromSeconds(settings.TimeoutSeconds);
+                   }
                });
 
             if (!System.Diagnostics.Debugger.IsAttached && RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
@@ -105,9 +108,12 @@ public class Program
 
             var host = builder.Build();
 
-            // A worker that throws stops the host, but Run() still returns normally; keep the workers to check afterwards
+            // A worker that throws stops the host, but Run() still returns normally; keep the workers to check afterwards.
+            // SyncWorker logs its own errors instead of throwing, so its ExitCode is checked too.
             var workers = host.Services.GetServices<IHostedService>().OfType<BackgroundService>().ToList();
-            string FailedWorkers() => string.Join(", ", workers.Where(w => w.ExecuteTask?.IsFaulted == true).Select(w => w.GetType().Name));
+            string FailedWorkers() => string.Join(", ", workers
+                .Where(w => w.ExecuteTask?.IsFaulted == true || w is SyncWorker { ExitCode: not 0 })
+                .Select(w => w.GetType().Name));
 
             // Windows service: the service reports "stopped" with exit code 0 before Run() returns, so Windows recovery
             // never sees the failure. Exit here instead: workers have already stopped cleanly, "stopped" is not reported yet.
