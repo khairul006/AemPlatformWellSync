@@ -13,7 +13,6 @@ public class SyncWorker : BackgroundService
     private readonly ILogger<SyncWorker> _logger;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IHostApplicationLifetime _applicationLifetime;
-    private readonly PlatformWellSource _source;
 
     public SyncWorker(
         ILogger<SyncWorker> logger,

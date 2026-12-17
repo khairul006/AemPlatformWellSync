@@ -108,9 +108,12 @@ public class Program
 
             var host = builder.Build();
 
-            // A worker that throws stops the host, but Run() still returns normally; keep the workers to check afterwards
+            // A worker that throws stops the host, but Run() still returns normally; keep the workers to check afterwards.
+            // SyncWorker logs its own errors instead of throwing, so its ExitCode is checked too.
             var workers = host.Services.GetServices<IHostedService>().OfType<BackgroundService>().ToList();
-            string FailedWorkers() => string.Join(", ", workers.Where(w => w.ExecuteTask?.IsFaulted == true).Select(w => w.GetType().Name));
+            string FailedWorkers() => string.Join(", ", workers
+                .Where(w => w.ExecuteTask?.IsFaulted == true || w is SyncWorker { ExitCode: not 0 })
+                .Select(w => w.GetType().Name));
 
             // Windows service: the service reports "stopped" with exit code 0 before Run() returns, so Windows recovery
             // never sees the failure. Exit here instead: workers have already stopped cleanly, "stopped" is not reported yet.

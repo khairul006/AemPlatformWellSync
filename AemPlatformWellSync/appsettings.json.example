@@ -5,8 +5,8 @@
   "ApiSettings": {
     "BaseUrl": "http://test-demo.aemenersol.com",
     "LoginPath": "/api/Account/Login",
-    "PlatformWellActualPath": "/api/PlatformWell/GetPlatformWellActual",
-    "PlatformWellDummyPath": "/api/PlatformWell/GetPlatformWellDummy",
+    "PlatformWellPath": "/api/PlatformWell/GetPlatformWellActual",
+    //"PlatformWellPath": "/api/PlatformWell/GetPlatformWellDummy",
     "TimeoutSeconds": 30,
     "Username": "",
     "Password": ""
