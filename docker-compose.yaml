@@ -1,0 +1,28 @@
+services:
+  aemplatformwellsync:
+    container_name: aemplatformwellsync
+    # Set your registry, e.g. <registry>.azurecr.io/<project>/aemplatformwellsync
+    image: aemplatformwellsync:${APP_VERSION}
+    build:
+      context: ./AemPlatformWellSync
+      dockerfile: Dockerfile
+      args:
+        APP_VERSION: ${APP_VERSION}
+    restart: always
+    environment:
+      - TZ=Asia/Kuala_Lumpur
+    volumes:
+      # Config is not in the image: mount it (Azure mounts it at /app/config/appsettings.json instead)
+      - "./data/appsettings.json:/app/appsettings.json:ro"
+#       - "./data/Logs:/app/Logs"
+#     networks:
+#       - shared-network
+#     logging:
+#       driver: "json-file"
+#       options:
+#         max-size: "50m"
+#         max-file: "3"
+
+# networks:
+#   shared-network:
+#     external: true

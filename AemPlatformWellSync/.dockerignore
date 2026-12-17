@@ -1,0 +1,14 @@
+# Ignore build output and other unnecessary files for Docker context
+bin/
+obj/
+.vs/
+.git/
+Dockerfile
+docker-compose.yml
+
+# logging
+/Logs
+
+# secrets: config holds passwords and keys, so it is mounted at runtime, never baked into the image
+/Secrets
+appsettings*.json
